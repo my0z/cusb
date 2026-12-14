@@ -1,6 +1,6 @@
 /**
  * 영지의 개인 대시보드 - Cloudflare Workers 버전
- * 마지막 수정: 2026-11-22 20:00 (KST)
+ * 마지막 수정: 2026-12-14 14:55 (KST)
  *
  * PHP curl_multi + 파일캐시 -> Workers Promise.allSettled + fetch(cf.cacheTtl) 로 포팅.
  * - 모든 외부 요청은 Promise.allSettled로 완전 병렬 실행 (한 사이트 지연이 전체를 막지 않음)
@@ -579,8 +579,36 @@ const HOT_SNAP_PREFIX = 'hotsnap:';
 const HOT_SNAP_RETAIN_MS = 3 * 60 * 60 * 1000; // 스냅샷 보관 3시간
 const HOT_SNAP_INTERVAL_MS = 30 * 60 * 1000; // 30분마다 스냅샷
 const HOT_SUMMARY_KEY = 'hot_topics_v1';
-const HOT_SUMMARY_META_KEY = 'hot_topics_last_run';
+const HOT_SUMMARY_META_KEY = 'hot_topics_last_run_v2'; // 작성 2026-12-14 14:55 KST: 키 이름 변경으로 배포 직후 바로 한 번 재생성
 const HOT_SUMMARY_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2시간마다 AI 요약
+const HOT_SUMMARY_RETRY_MS = 10 * 60 * 1000; // 작성 2026-12-14 14:55 KST: 실패하면 10분 뒤 재시도 (예전엔 2시간 대기라 한번 실패하면 계속 낡은 결과가 남았음)
+
+// 작성 2026-12-14 14:55 KST: 8b 모델이 JSON 앞뒤에 설명이나 코드펜스를 붙이거나 끝이 잘려도
+// 첫 [ 부터 마지막 ] 까지를 파싱하고 실패하면 마지막 } 까지 잘라 ] 로 닫아서 살려냄
+function extractJsonArray(raw) {
+  const s = String(raw || '');
+  const a = s.indexOf('[');
+  if (a < 0) return null;
+  const b = s.lastIndexOf(']');
+  if (b > a) {
+    try {
+      const arr = JSON.parse(s.slice(a, b + 1));
+      if (Array.isArray(arr)) return arr;
+    } catch (e) {
+      /* 아래 복구 시도 */
+    }
+  }
+  const c = s.lastIndexOf('}');
+  if (c > a) {
+    try {
+      const arr = JSON.parse(s.slice(a, c + 1) + ']');
+      if (Array.isArray(arr)) return arr;
+    } catch (e) {
+      /* 포기 */
+    }
+  }
+  return null;
+}
 
 function extractTitlesFromList(allList) {
   const joined = allList.join('');
@@ -681,10 +709,11 @@ async function maybeSummarizeHotTopics(env) {
 제목 목록:
 ${indexedList}`;
 
+  let ok = false; // 작성 2026-12-14 14:55 KST: 성공해야만 2시간 대기, 실패하면 10분 뒤 재시도
   try {
     const res = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', { // 작성 2026-11-22 20:00 KST: 70b에서 8b로 변경 (neuron 절약, fp8은 11-20 폐기라 기본 8b 사용)
       messages: [{ role: 'user', content: prompt }],
-      max_tokens: 1000,
+      max_tokens: 1500,
     });
     let raw = '';
     if (typeof res === 'string') raw = res;
@@ -692,8 +721,7 @@ ${indexedList}`;
     else if (res?.response != null) raw = JSON.stringify(res.response);
     else raw = JSON.stringify(res ?? '');
     raw = raw.trim();
-    const jsonStr = raw.replace(/^```json\s*|```\s*$/g, '').trim();
-    const parsed = JSON.parse(jsonStr);
+    const parsed = extractJsonArray(raw);
     if (Array.isArray(parsed) && parsed.length) {
       // 인덱스를 실제 {title, href}로 치환해서 저장 (렌더링 시 다시 매칭할 필요 없게)
       const items = parsed.map((it) => {
@@ -711,14 +739,16 @@ ${indexedList}`;
       });
       await env.DASH_KV.put(HOT_SUMMARY_KEY, JSON.stringify({ items, generatedAt: now }));
       await env.DASH_KV.put('hot_topics_debug', `성공: ${items.length}개 주제 저장 at ${new Date(now).toISOString()}`);
+      ok = true;
     } else {
       await env.DASH_KV.put('hot_topics_debug', `AI 응답은 받았는데 배열이 비어있거나 형식이 다름. raw: ${raw.slice(0, 500)}`);
     }
   } catch (e) {
     await env.DASH_KV.put('hot_topics_debug', `에러: ${e.message || String(e)} at ${new Date(now).toISOString()}`);
   } finally {
-    // 실패하더라도 다음 사이클까지 텀은 유지 (같은 실패를 매분 반복 호출하지 않도록)
-    await env.DASH_KV.put(HOT_SUMMARY_META_KEY, String(now));
+    // 성공이면 다음 요약까지 2시간 대기 / 실패면 10분 뒤 재시도 (매분 반복 호출은 방지)
+    const lastRun = ok ? now : now - HOT_SUMMARY_INTERVAL_MS + HOT_SUMMARY_RETRY_MS;
+    await env.DASH_KV.put(HOT_SUMMARY_META_KEY, String(lastRun));
   }
 }
 
@@ -743,6 +773,12 @@ async function renderHotTopicsBox(env) {
   if (!data || !Array.isArray(data.items) || !data.items.length) return '';
 
   const ago = Math.max(0, Math.round((Date.now() - data.generatedAt) / 60000));
+  // 작성 2026-12-14 14:55 KST: 3시간 넘게 갱신 안 되면 박스 위에 원인(hot_topics_debug)을 빨간 줄로 표시 (모바일이라 KV를 못 보므로)
+  let staleNote = '';
+  if (ago > 180) {
+    const dbgMsg = await env.DASH_KV.get('hot_topics_debug');
+    staleNote = `<div style="background:#7a1f1f;color:#fff;padding:6px 14px;font-size:12px;word-break:break-all;">⚠ 갱신 지연 ${Math.round(ago / 60)}시간 — ${dbgMsg ? dbgMsg.replace(/</g, '&lt;').slice(0, 300) : '기록 없음'}</div>`;
+  }
   const rows = data.items
     .map((it, i) => {
       const stocksHtml =
@@ -769,6 +805,7 @@ async function renderHotTopicsBox(env) {
 
   return `<div style="margin:8px;border-radius:12px;overflow:hidden;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,0.15);">
     <div style="background:#222;color:#fff;padding:8px 14px;font-weight:bold;font-size:14px;">🔥 지금 가장 뜨거운 주제 (${ago}분 전 기준)</div>
+    ${staleNote}
     ${rows}
   </div>`;
 }
@@ -859,8 +896,7 @@ ${titles.join('\n')}`;
     else if (typeof res?.response === 'string') raw = res.response;
     else if (res?.response != null) raw = JSON.stringify(res.response);
     else raw = JSON.stringify(res ?? '');
-    const jsonStr = raw.trim().replace(/^```json\s*|```\s*$/g, '').trim();
-    const parsed = JSON.parse(jsonStr);
+    const parsed = extractJsonArray(raw); // 작성 2026-12-14 14:55 KST: 8b 출력 복구 파서 공통 사용
     if (!Array.isArray(parsed) || !parsed.length) return;
     const seen = new Set();
     const items = [];
