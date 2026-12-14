@@ -1,6 +1,6 @@
 /**
  * 영지의 개인 대시보드 - Cloudflare Workers 버전
- * 마지막 수정: 2026-12-14 16:26 (KST)
+ * 마지막 수정: 2026-12-14 16:35 (KST)
  *
  * PHP curl_multi + 파일캐시 -> Workers Promise.allSettled + fetch(cf.cacheTtl) 로 포팅.
  * - 모든 외부 요청은 Promise.allSettled로 완전 병렬 실행 (한 사이트 지연이 전체를 막지 않음)
@@ -1140,7 +1140,22 @@ async function buildDashboard(env, forceFreshFinance = false) {
     allList = await filterStaleRows(env, allList);
     shuffle(allList);
     await maybeSaveHotSnapshot(env, allList);
-    const hotTopicsHtml = (await renderMoneyKeywordsBox(env)) + (await renderHotTopicsBox(env));
+    // TEMP 작성 2026-12-14 16:35 KST: slrclub 연결 진단용 (파싱 0건일 때만 맨 위에 초록 박스로 표시). 원인 확인되면 삭제할 것.
+    let slrDebugHtml = '';
+    {
+      const slrCount = parseSlrclub(boards.slrclub || '').length;
+      if (slrCount === 0) {
+        const d = boardDebug.slrclub || {};
+        const h = boards.slrclub || '';
+        const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const snip = (ratio) => esc(h.slice(Math.floor(h.length * ratio), Math.floor(h.length * ratio) + 220));
+        slrDebugHtml = `<div style="margin:8px;padding:8px 12px;background:#222;color:#0f0;font-size:11px;font-family:monospace;border-radius:8px;word-break:break-all;">
+          [slrclub dbg] http=${d.httpCode} bytes=${d.bytes} error=${esc(d.error || '없음')} 파싱=${slrCount}건<br>url=${esc(d.url || '')}<br>
+          ${h ? `0%: ${snip(0)}<br>25%: ${snip(0.25)}<br>50%: ${snip(0.5)}` : '(본문 비어있음)'}
+        </div>`;
+      }
+    }
+    const hotTopicsHtml = slrDebugHtml + (await renderMoneyKeywordsBox(env)) + (await renderHotTopicsBox(env));
 
     const debugAll = { ...financeDebug, ...boardDebug };
     const debugHtml = Object.entries(debugAll)
