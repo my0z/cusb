@@ -1,6 +1,6 @@
 /**
  * 영지의 개인 대시보드 - Cloudflare Workers 버전
- * 마지막 수정: 2026-12-14 14:55 (KST)
+ * 마지막 수정: 2026-12-14 15:59 (KST)
  *
  * PHP curl_multi + 파일캐시 -> Workers Promise.allSettled + fetch(cf.cacheTtl) 로 포팅.
  * - 모든 외부 요청은 Promise.allSettled로 완전 병렬 실행 (한 사이트 지연이 전체를 막지 않음)
@@ -579,9 +579,29 @@ const HOT_SNAP_PREFIX = 'hotsnap:';
 const HOT_SNAP_RETAIN_MS = 3 * 60 * 60 * 1000; // 스냅샷 보관 3시간
 const HOT_SNAP_INTERVAL_MS = 30 * 60 * 1000; // 30분마다 스냅샷
 const HOT_SUMMARY_KEY = 'hot_topics_v1';
-const HOT_SUMMARY_META_KEY = 'hot_topics_last_run_v2'; // 작성 2026-12-14 14:55 KST: 키 이름 변경으로 배포 직후 바로 한 번 재생성
+const HOT_SUMMARY_META_KEY = 'hot_topics_last_run_v3'; // 작성 2026-12-14 14:55 KST: 키 이름 변경으로 배포 직후 바로 한 번 재생성
 const HOT_SUMMARY_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2시간마다 AI 요약
 const HOT_SUMMARY_RETRY_MS = 10 * 60 * 1000; // 작성 2026-12-14 14:55 KST: 실패하면 10분 뒤 재시도 (예전엔 2시간 대기라 한번 실패하면 계속 낡은 결과가 남았음)
+
+// 작성 2026-12-14 15:59 KST: 모델이 폐기되면 5028 에러가 나므로 여러 모델을 순서대로 시도 (앞이 실패하면 다음 모델)
+// 8b 계열 먼저(neuron 절약) 마지막에 70b까지 폴백. 전부 실패하면 모든 에러를 모아 던짐(hot_topics_debug에 표시됨)
+const AI_MODELS = [
+  '@cf/meta/llama-3.1-8b-instruct-fast',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  '@cf/meta/llama-3.1-8b-instruct',
+];
+async function runAiWithFallback(env, messages, maxTokens) {
+  const errs = [];
+  for (const model of AI_MODELS) {
+    try {
+      const res = await env.AI.run(model, { messages, max_tokens: maxTokens });
+      return { res, model };
+    } catch (e) {
+      errs.push(`${model.split('/').pop()}: ${String((e && e.message) || e).slice(0, 90)}`);
+    }
+  }
+  throw new Error('모든 모델 실패 / ' + errs.join(' | '));
+}
 
 // 작성 2026-12-14 14:55 KST: 8b 모델이 JSON 앞뒤에 설명이나 코드펜스를 붙이거나 끝이 잘려도
 // 첫 [ 부터 마지막 ] 까지를 파싱하고 실패하면 마지막 } 까지 잘라 ] 로 닫아서 살려냄
@@ -711,10 +731,7 @@ ${indexedList}`;
 
   let ok = false; // 작성 2026-12-14 14:55 KST: 성공해야만 2시간 대기, 실패하면 10분 뒤 재시도
   try {
-    const res = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', { // 작성 2026-11-22 20:00 KST: 70b에서 8b로 변경 (neuron 절약, fp8은 11-20 폐기라 기본 8b 사용)
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 1500,
-    });
+    const { res, model: usedModel } = await runAiWithFallback(env, [{ role: 'user', content: prompt }], 1500); // 작성 2026-12-14 15:59 KST: 모델 폐기 대비 순차 폴백
     let raw = '';
     if (typeof res === 'string') raw = res;
     else if (typeof res?.response === 'string') raw = res.response;
@@ -738,7 +755,7 @@ ${indexedList}`;
         };
       });
       await env.DASH_KV.put(HOT_SUMMARY_KEY, JSON.stringify({ items, generatedAt: now }));
-      await env.DASH_KV.put('hot_topics_debug', `성공: ${items.length}개 주제 저장 at ${new Date(now).toISOString()}`);
+      await env.DASH_KV.put('hot_topics_debug', `성공(${usedModel.split('/').pop()}): ${items.length}개 주제 저장 at ${new Date(now).toISOString()}`);
       ok = true;
     } else {
       await env.DASH_KV.put('hot_topics_debug', `AI 응답은 받았는데 배열이 비어있거나 형식이 다름. raw: ${raw.slice(0, 500)}`);
@@ -887,10 +904,7 @@ async function maybeGenerateMoneyKeywords(env) {
 ${titles.join('\n')}`;
 
   try {
-    const res = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', { // 작성 2026-11-22 20:00 KST: 70b에서 8b로 변경 (neuron 절약, fp8은 11-20 폐기라 기본 8b 사용)
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 1500,
-    });
+    const { res, model: usedModel } = await runAiWithFallback(env, [{ role: 'user', content: prompt }], 1500); // 작성 2026-12-14 15:59 KST: 모델 폐기 대비 순차 폴백
     let raw = '';
     if (typeof res === 'string') raw = res;
     else if (typeof res?.response === 'string') raw = res.response;
