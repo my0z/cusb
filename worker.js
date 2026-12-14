@@ -1,6 +1,6 @@
 /**
  * 영지의 개인 대시보드 - Cloudflare Workers 버전
- * 마지막 수정: 2026-12-14 15:59 (KST)
+ * 마지막 수정: 2026-12-14 16:26 (KST)
  *
  * PHP curl_multi + 파일캐시 -> Workers Promise.allSettled + fetch(cf.cacheTtl) 로 포팅.
  * - 모든 외부 요청은 Promise.allSettled로 완전 병렬 실행 (한 사이트 지연이 전체를 막지 않음)
@@ -579,7 +579,7 @@ const HOT_SNAP_PREFIX = 'hotsnap:';
 const HOT_SNAP_RETAIN_MS = 3 * 60 * 60 * 1000; // 스냅샷 보관 3시간
 const HOT_SNAP_INTERVAL_MS = 30 * 60 * 1000; // 30분마다 스냅샷
 const HOT_SUMMARY_KEY = 'hot_topics_v1';
-const HOT_SUMMARY_META_KEY = 'hot_topics_last_run_v3'; // 작성 2026-12-14 14:55 KST: 키 이름 변경으로 배포 직후 바로 한 번 재생성
+const HOT_SUMMARY_META_KEY = 'hot_topics_last_run_v4'; // 작성 2026-12-14 14:55 KST: 키 이름 변경으로 배포 직후 바로 한 번 재생성
 const HOT_SUMMARY_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2시간마다 AI 요약
 const HOT_SUMMARY_RETRY_MS = 10 * 60 * 1000; // 작성 2026-12-14 14:55 KST: 실패하면 10분 뒤 재시도 (예전엔 2시간 대기라 한번 실패하면 계속 낡은 결과가 남았음)
 
@@ -624,10 +624,47 @@ function extractJsonArray(raw) {
       const arr = JSON.parse(s.slice(a, c + 1) + ']');
       if (Array.isArray(arr)) return arr;
     } catch (e) {
-      /* 포기 */
+      /* 아래 객체 스캔 시도 */
     }
   }
-  return null;
+  return scanJsonObjects(s);
+}
+
+// 작성 2026-12-14 16:26 KST: 8b가 배열을 한 번에 안 묶고 [{...}] [{...}] 처럼 따로따로 내놓거나 중간이 깨져도
+// 문자열 따옴표를 고려해 중괄호 짝이 맞는 객체를 하나씩 뽑아 파싱 가능한 것만 모음
+function scanJsonObjects(s) {
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}' && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        try {
+          const o = JSON.parse(s.slice(start, i + 1));
+          if (o && typeof o === 'object' && !Array.isArray(o)) out.push(o);
+        } catch (e) {
+          /* 깨진 객체는 건너뜀 */
+        }
+        start = -1;
+      }
+    }
+  }
+  return out.length ? out : null;
 }
 
 function extractTitlesFromList(allList) {
@@ -723,7 +760,7 @@ async function maybeSummarizeHotTopics(env) {
 - stocks: 이 주제와 직접 관련된 국내/미국 상장 종목명이 있으면 배열로 (억지로 끼워맞추지 말고, 없으면 빈 배열)
 - sources: 이 주제 판단의 근거가 된 제목들의 인덱스 번호 배열 (최대 5개, 정확히 관련된 것만)
 
-아래 JSON 배열 형식으로만 답하라. 다른 설명은 절대 넣지 마라.
+반드시 하나의 JSON 배열 안에 정확히 5개 객체만 담아 아래 형식으로만 답하라. 제목 하나당 객체 하나를 만들지 말고 여러 제목을 묶은 주제로 써라. 다른 설명은 절대 넣지 마라.
 [{"topic":"...","reason":"...","stocks":["..."],"sources":[3,17,42]}]
 
 제목 목록:
@@ -741,7 +778,7 @@ ${indexedList}`;
     const parsed = extractJsonArray(raw);
     if (Array.isArray(parsed) && parsed.length) {
       // 인덱스를 실제 {title, href}로 치환해서 저장 (렌더링 시 다시 매칭할 필요 없게)
-      const items = parsed.map((it) => {
+      const items = parsed.slice(0, 5).map((it) => { // 작성 2026-12-14 16:26 KST: 8b가 5개 넘게 내놓아도 상위 5개만
         const sourceIdx = Array.isArray(it.sources) ? it.sources : [];
         const sources = sourceIdx
           .map((i) => capped[i])
